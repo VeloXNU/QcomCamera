@@ -1,0 +1,11 @@
+out/
+build/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.dylib
+*.metallib
+*.air
+*.log
+.DS_Store

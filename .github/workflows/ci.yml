@@ -1,0 +1,15 @@
+name: QcomCamera CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run camera core, sensor, SoftISP, and ABI contract ASan/UBSan tests
+        run: ./tools/test.sh
