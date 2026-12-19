@@ -7,6 +7,7 @@
 #include <CoreVideo/CoreVideo.h>
 #include <ptrauth.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -77,29 +78,25 @@ typedef struct QCamCMCaptureSymbols {
 
 const QCamCMCaptureSymbols *qcam_cmcapture_symbols(void);
 OSStatus qcam_device_create(CFAllocatorRef alloc, CFDictionaryRef options, void **deviceOut);
-void qcam_install_photo_encoder_hooks(void);
-void qcam_install_video_pipeline_hooks(void);
+
 void qcam_set_video_recording_active(bool active);
+bool qcam_is_video_recording_active(void);
 void qcam_set_target_fps(uint32_t fpsMilli);
 void qcam_notify_mscsn_node(void *node);
 void *qcam_get_mscsn_node(void);
-void qcam_schedule_video_finish(void);
 void qcam_notify_still_emitted(void);
-bool qcam_is_video_recording_active(void);
+void qcam_notify_still_reference_frame(CMTime pts);
+void qcam_notify_still_did_complete(CMTime pts);
+void qcam_set_next_still_flash_mode(int32_t mode);
+void qcam_schedule_video_finish(void);
 void qcam_notify_fcoord_emitted_video(void);
 bool qcam_consume_fcoord_emitted_video(void);
 
-/* Metal GPU ISP entry point (isp/MetalIspPipeline.mm). */
-bool qcom_metal_isp_process_pixelbuffer(
-    const uint8_t *raw10,
-    size_t rawBytes,
-    uint32_t srcW,
-    uint32_t srcH,
-    uint32_t srcStride,
-    uint8_t bayer,
-    uint32_t blackLevel,
-    CVPixelBufferRef pb,
-    void *ispState);
+struct QCamHookDescriptor;
+const struct QCamHookDescriptor *qcam_photo_hook_descriptors(size_t *outCount);
+const struct QCamHookDescriptor *qcam_video_hook_descriptors(size_t *outCount);
+void qcam_register_sw_video_encoders(void);
+bool qcam_heic_encoder_available(void);
 
 #ifdef __cplusplus
 }

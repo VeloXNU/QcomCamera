@@ -14,6 +14,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "ActiveModel.h"
 #include "AeAwbControl.h"
 #include "CameraRing.h"
 #include "CameraSession.h"
@@ -26,6 +27,8 @@
 #include "SensorRegistry.h"
 #include "Sm8650Camss.h"
 #include "Sm8650CsiphyV220.h"
+
+static_assert(QCOM_MODEL_RING_SLOTS == kQcomCamRingSlots, "ring slot mismatch");
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void qcom_camera_service_static_init(void) __asm__("__GLOBAL__sub_I_QcomCameraService.cpp");
@@ -660,6 +663,14 @@ bool probeSensor(const QcomCamSensorSpec &s) {
             kprintf("QCOM_CAM sensor%u (%s) probe fail idle=%u ack=%x\n",
                     s.sensor_index, s.name, idle ? 1u : 0u, ack);
         }
+        if (idle && s.sensor_index == 0u && QCOM_MODEL_ACTUATOR0_SLAVE8 != 0u) {
+            if (qcom_cci_probe_addr(&bus.ops, QCOM_MODEL_ACTUATOR0_SLAVE8)) {
+                uint8_t rd2[2]{};
+                const bool rdOk = qcom_cci_read_raw2(&bus.ops, QCOM_MODEL_ACTUATOR0_SLAVE8, rd2);
+                IOLog("QCOM_CAM vcm_probe addr=0x%02x rd=%02x%02x ok=%u\n",
+                      QCOM_MODEL_ACTUATOR0_SLAVE8, rd2[0], rd2[1], rdOk ? 1u : 0u);
+            }
+        }
         IOSleep(20);
         cciGiveBack(bus);
     }
@@ -877,6 +888,9 @@ struct CamStreamCtx {
     uint32_t askGain = 0;
     uint32_t askVts = 0;
     bool askPending = false;
+    bool askFocusPending = false;
+    uint32_t askFocusPos = 0;
+    uint32_t curFocusPos = 0;
     uint32_t errors = 0;
     uint64_t lastAcquireMs = 0;
     uint32_t waitToken = 0;
@@ -884,6 +898,74 @@ struct CamStreamCtx {
 };
 
 CamStreamCtx *gStream = nullptr;
+
+struct FlashHw {
+    bool ready = false;
+    bool active = false;
+    uint32_t mode = 0;
+    uint64_t lastKeepaliveMs = 0;
+    uint64_t lastStrobeMs = 0;
+    int apid = -1;
+    uint8_t ledMask = QCOM_MODEL_FLASH_LED_MASK;
+    Window chnl{};
+    IOLock *lock = nullptr;
+};
+
+FlashHw gFlash{};
+
+bool spmiFlashWrite8(uint8_t reg, uint8_t val) {
+    if (!gFlash.ready || !gFlash.chnl.va) return false;
+    wr32(gFlash.chnl, 0x10u, val);
+    wr32(gFlash.chnl, 0x00u, (0u << 27) | (static_cast<uint32_t>(reg) << 4));
+    for (unsigned n = 0; n < 10000u; ++n) {
+        const uint32_t st = rd32(gFlash.chnl, 0x08u);
+        if (st & 1u) return (st & 0xeu) == 0u;
+    }
+    return false;
+}
+
+bool flashForceOffLocked() {
+    if (!gFlash.ready) return false;
+    const bool ok = spmiFlashWrite8(0x4eu, 0x00u) && spmiFlashWrite8(0x46u, 0x00u);
+    gFlash.active = false;
+    gFlash.mode = 0u;
+    return ok;
+}
+
+void flashForceOff() {
+    if (!gFlash.ready || !gFlash.lock) return;
+    IOLockLock(gFlash.lock);
+    const bool wasActive = gFlash.active;
+    const bool ok = flashForceOffLocked();
+    IOLockUnlock(gFlash.lock);
+    if (wasActive) {
+        IOLog("QCOM_CAM flash off ok=%u\n", ok ? 1u : 0u);
+    }
+}
+
+void flashWatchdogCheck(bool ucOpen, uint64_t now) {
+    if (!gFlash.ready || !gFlash.lock) return;
+    bool tripped = false;
+    bool ok = false;
+    IOLockLock(gFlash.lock);
+    if (gFlash.active && gFlash.mode == 1u &&
+        (!ucOpen || (now >= gFlash.lastKeepaliveMs && (now - gFlash.lastKeepaliveMs) > 30000ULL))) {
+        ok = flashForceOffLocked();
+        tripped = true;
+    }
+    IOLockUnlock(gFlash.lock);
+    if (tripped) {
+        IOLog("QCOM_CAM flash_watchdog_off ok=%u\n", ok ? 1u : 0u);
+    }
+}
+
+bool writeVcmPosition(const CciBus &bus, uint8_t slave8, uint16_t pos) {
+    const uint16_t maxPos = QCOM_MODEL_ACTUATOR0_MAX_POS ? QCOM_MODEL_ACTUATOR0_MAX_POS : 1023u;
+    if (pos > maxPos) pos = maxPos;
+    const uint8_t b0 = static_cast<uint8_t>((pos >> 4) & 0x3fu);
+    const uint8_t b1 = static_cast<uint8_t>(((pos & 0x0fu) << 4) | 0x0du);
+    return qcom_cci_write_raw2(&bus.ops, slave8, b0, b1);
+}
 
 uint64_t nowMs() {
     uint64_t ns = 0;
@@ -1013,6 +1095,8 @@ void runContinuousSession(CamStreamCtx &ctx, uint32_t sensorIdx, uint32_t modeId
     ctx.curVts = ctx.nextVts = initVts;
     ctx.nextFromSeq = 0;
     ctx.askPending = false;
+    ctx.askFocusPending = false;
+    ctx.curFocusPos = 0;
     ctx.lastAcquireMs = nowMs();
     ctx.streaming = true;
     ctx.wantStart = false;
@@ -1030,6 +1114,8 @@ void runContinuousSession(CamStreamCtx &ctx, uint32_t sensorIdx, uint32_t modeId
     {
         uint64_t lastFrameMs = nowMs();
         uint64_t lastDoneSeen = 0;
+        uint64_t lastSofMach = 0;
+        uint64_t sofDeltaNs = 0;
 
         while (true) {
             IOSleep(2);
@@ -1043,20 +1129,28 @@ void runContinuousSession(CamStreamCtx &ctx, uint32_t sensorIdx, uint32_t modeId
 
             const bool eof = (rdiIrq & (1u << 3)) != 0u;
             const bool sof = (rdiIrq & (1u << 4)) != 0u;
+            const uint64_t irqMach = (eof || sof) ? mach_absolute_time() : 0ULL;
             bool doAe = false;
             uint32_t aeExp = 0, aeGain = 0, aeVts = 0;
+            bool doFocus = false;
+            uint32_t focusPos = 0;
             bool shouldStop = false;
 
             IOLockLock(ctx.lock);
             if (eof && ctx.ring.writingSlot >= 0) {
                 lastFrameMs = now;
+                if (lastSofMach != 0ULL && irqMach >= lastSofMach) {
+                    absolutetime_to_nanoseconds(irqMach - lastSofMach, &sofDeltaNs);
+                } else {
+                    sofDeltaNs = 0ULL;
+                }
                 if (ctx.nextFromSeq && (ctx.ring.framesDone + 1u) >= ctx.nextFromSeq) {
                     ctx.curExp = ctx.nextExp;
                     ctx.curGain = ctx.nextGain;
                     ctx.curVts = ctx.nextVts;
                     ctx.nextFromSeq = 0;
                 }
-                qcom_cam_ring_on_eof(&ctx.ring, mach_absolute_time(), ctx.curExp, ctx.curGain, ctx.curVts);
+                qcom_cam_ring_on_eof(&ctx.ring, irqMach, ctx.curExp, ctx.curGain, ctx.curVts);
                 lastDoneSeen = ctx.ring.framesDone;
                 IOLockWakeup(ctx.lock, &ctx.waitToken, false);
                 if (ctx.askPending) {
@@ -1066,9 +1160,15 @@ void runContinuousSession(CamStreamCtx &ctx, uint32_t sensorIdx, uint32_t modeId
                     aeVts = ctx.askVts;
                     ctx.askPending = false;
                 }
+                if (ctx.askFocusPending) {
+                    doFocus = true;
+                    focusPos = ctx.askFocusPos;
+                    ctx.askFocusPending = false;
+                }
             }
             if (sof) {
-                const int32_t pick = qcom_cam_ring_on_sof(&ctx.ring);
+                lastSofMach = irqMach;
+                const int32_t pick = qcom_cam_ring_on_sof(&ctx.ring, irqMach);
                 if (pick >= 0) {
                     const uint64_t pa = ctx.slotPa[pick];
                     wr32(gCam.csidLite0, QCOM_SM8650_VFE_LITE_WM0_ADDR, static_cast<uint32_t>(pa >> 8));
@@ -1077,11 +1177,27 @@ void runContinuousSession(CamStreamCtx &ctx, uint32_t sensorIdx, uint32_t modeId
                     wr32(gCam.csidLite0, 0x018u, 0x00100010u);
                 }
             }
+            bool ucOpenSnap = false;
             if (ctx.wantStop || (ctx.wantStart && (ctx.wantSensor != sensorIdx || ctx.wantMode != modeIdx)) ||
                 (now - ctx.lastAcquireMs > 5000ULL) || (now - lastFrameMs > 2500ULL)) {
                 shouldStop = true;
             }
+            ucOpenSnap = ctx.ucOpen;
             IOLockUnlock(ctx.lock);
+
+            if (gFlash.active) {
+                if (ucOpenSnap && gFlash.mode == 1u && gFlash.lock) {
+                    IOLockLock(gFlash.lock);
+                    if (gFlash.active && gFlash.mode == 1u) gFlash.lastKeepaliveMs = now;
+                    IOLockUnlock(gFlash.lock);
+                }
+                flashWatchdogCheck(ucOpenSnap, now);
+            }
+
+            if (eof && (lastDoneSeen == 1u || lastDoneSeen == 30u || lastDoneSeen == 60u)) {
+                IOLog("QCOM_CAM_P0_TIMING sensor=%u f=%llu sof_to_eof_us=%llu\n",
+                      sensorIdx, lastDoneSeen, sofDeltaNs / 1000ULL);
+            }
 
             if (shouldStop) {
                 if (now - lastFrameMs > 2500ULL) {
@@ -1098,6 +1214,11 @@ void runContinuousSession(CamStreamCtx &ctx, uint32_t sensorIdx, uint32_t modeId
                 ctx.nextVts = aeVts;
                 ctx.nextFromSeq = lastDoneSeen + 2u;
                 IOLockUnlock(ctx.lock);
+            }
+            if (sensorIdx == 0u && doFocus && QCOM_MODEL_ACTUATOR0_SLAVE8 != 0u) {
+                if (writeVcmPosition(bus, QCOM_MODEL_ACTUATOR0_SLAVE8, static_cast<uint16_t>(focusPos))) {
+                    ctx.curFocusPos = focusPos;
+                }
             }
 
             if (eof && (lastDoneSeen % 60u) == 0u) {
@@ -1122,7 +1243,14 @@ cleanup:
     IOLockWakeup(ctx.lock, &ctx.startToken, false);
     IOLockUnlock(ctx.lock);
 
+    if (sensorIdx == 0u && gFlash.active) {
+        flashForceOff();
+    }
     if (cciActive) {
+        if (sensorIdx == 0u && ctx.curFocusPos != 0u && QCOM_MODEL_ACTUATOR0_SLAVE8 != 0u) {
+            (void)writeVcmPosition(bus, QCOM_MODEL_ACTUATOR0_SLAVE8, 0u);
+            ctx.curFocusPos = 0u;
+        }
         if (cciStreaming) {
             (void)qcom_cci_write_table(&bus.ops, s.slave_8bit, s.stream_off_regs, s.stream_off_count, nullptr);
             IOSleep(35);
@@ -1215,9 +1343,20 @@ void runCameraService(CamHw &hw) {
           static_cast<unsigned long>(ctx.slotBytes), qcom_camera_stats[3], qcom_camera_stats[4]);
 
     while (true) {
+        bool ucOpenSnap = false;
         IOLockLock(ctx.lock);
         while (!ctx.wantStart) {
-            IOLockSleep(ctx.lock, &ctx.startToken, THREAD_UNINT);
+            if (gFlash.active) {
+                uint64_t deadline = 0;
+                clock_interval_to_deadline(1000u, kMillisecondScale, &deadline);
+                (void)IOLockSleepDeadline(ctx.lock, &ctx.startToken, deadline, THREAD_UNINT);
+                ucOpenSnap = ctx.ucOpen;
+                IOLockUnlock(ctx.lock);
+                flashWatchdogCheck(ucOpenSnap, nowMs());
+                IOLockLock(ctx.lock);
+            } else {
+                IOLockSleep(ctx.lock, &ctx.startToken, THREAD_UNINT);
+            }
         }
         const uint32_t sensorIdx = ctx.wantSensor;
         const uint32_t modeIdx = ctx.wantMode;
@@ -1247,14 +1386,16 @@ extern "C" void qcom_cam_uc_open(void) {
 }
 
 extern "C" void qcom_cam_uc_close(void) {
-    if (!gStream) return;
-    IOLockLock(gStream->lock);
-    gStream->ucOpen = false;
-    gStream->wantStart = false;
-    gStream->wantStop = true;
-    IOLockWakeup(gStream->lock, &gStream->startToken, false);
-    IOLockWakeup(gStream->lock, &gStream->waitToken, false);
-    IOLockUnlock(gStream->lock);
+    if (gStream) {
+        IOLockLock(gStream->lock);
+        gStream->ucOpen = false;
+        gStream->wantStart = false;
+        gStream->wantStop = true;
+        IOLockWakeup(gStream->lock, &gStream->startToken, false);
+        IOLockWakeup(gStream->lock, &gStream->waitToken, false);
+        IOLockUnlock(gStream->lock);
+    }
+    flashForceOff();
 }
 
 extern "C" IOBufferMemoryDescriptor *qcom_cam_uc_memory(uint32_t type) {
@@ -1263,7 +1404,7 @@ extern "C" IOBufferMemoryDescriptor *qcom_cam_uc_memory(uint32_t type) {
     return gStream->slotMem[type];
 }
 
-extern "C" int qcom_cam_uc_start(uint32_t sensorIdx, uint32_t modeIdx, uint64_t out[9]) {
+extern "C" int qcom_cam_uc_start(uint32_t sensorIdx, uint32_t modeIdx, uint64_t out[10]) {
     const QcomCamSensorSpec *spec = qcom_cam_sensor_by_index(sensorIdx);
     if (!gStream || !spec || modeIdx >= spec->mode_count) return QCOM_CAM_ERR_INVALID;
     IOLockLock(gStream->lock);
@@ -1294,6 +1435,7 @@ extern "C" int qcom_cam_uc_start(uint32_t sensorIdx, uint32_t modeIdx, uint64_t 
         out[6] = gStream->gainUnity;
         out[7] = gStream->gainMax;
         out[8] = gStream->slotBytes;
+        out[9] = gStream->ring.generation;
     }
     IOLockUnlock(gStream->lock);
     return ok ? QCOM_CAM_OK : QCOM_CAM_ERR_IO;
@@ -1316,7 +1458,7 @@ extern "C" int qcom_cam_uc_stop(void) {
     return QCOM_CAM_OK;
 }
 
-extern "C" int qcom_cam_uc_acquire(uint32_t timeoutMs, uint64_t out[8]) {
+extern "C" int qcom_cam_uc_acquire_ex(uint32_t timeoutMs, uint32_t flags, uint64_t out[8]) {
     if (!gStream) return QCOM_CAM_ERR_NOT_READY;
     uint64_t deadline = 0;
     clock_interval_to_deadline(timeoutMs ? timeoutMs : 1u, kMillisecondScale, &deadline);
@@ -1349,17 +1491,118 @@ extern "C" int qcom_cam_uc_acquire(uint32_t timeoutMs, uint64_t out[8]) {
     const size_t bytes = gStream->frameBytes;
     IOLockUnlock(gStream->lock);
 
-    dcacheCleanInv(reinterpret_cast<uintptr_t>(va), bytes);
+    if ((flags & kQcomCamAcqFlagGpuOnly) == 0u) {
+        dcacheCleanInv(reinterpret_cast<uintptr_t>(va), bytes);
+    }
     return 0;
 }
 
-extern "C" int qcom_cam_uc_release(uint32_t slotIdx) {
+extern "C" int qcom_cam_uc_acquire(uint32_t timeoutMs, uint64_t out[8]) {
+    return qcom_cam_uc_acquire_ex(timeoutMs, 0u, out);
+}
+
+extern "C" int qcom_cam_uc_pin_slot(uint32_t slotIdx, uint32_t generation) {
     if (!gStream || slotIdx >= kQcomCamRingSlots) return QCOM_CAM_ERR_INVALID;
     IOLockLock(gStream->lock);
-    (void)qcom_cam_ring_release(&gStream->ring, slotIdx);
+    const bool ok = qcom_cam_ring_pin_slot_gen(&gStream->ring, slotIdx, generation);
     gStream->lastAcquireMs = nowMs();
     IOLockUnlock(gStream->lock);
+    return ok ? QCOM_CAM_OK : QCOM_CAM_ERR_INVALID;
+}
+
+extern "C" int qcom_cam_uc_set_focus(uint32_t sensorIdx, uint32_t position) {
+    if (!gStream || sensorIdx != 0u || QCOM_MODEL_ACTUATOR0_SLAVE8 == 0u) return QCOM_CAM_ERR_NOT_READY;
+    const uint32_t maxPos = QCOM_MODEL_ACTUATOR0_MAX_POS ? QCOM_MODEL_ACTUATOR0_MAX_POS : 1023u;
+    if (position > maxPos) position = maxPos;
+    IOLockLock(gStream->lock);
+    gStream->askFocusPos = position;
+    gStream->askFocusPending = true;
+    IOLockUnlock(gStream->lock);
     return QCOM_CAM_OK;
+}
+
+extern "C" int qcom_cam_uc_set_flash(uint32_t sensorIdx, uint32_t mode, uint32_t currentMa, uint32_t durationMs) {
+    if (sensorIdx != 0u || !gFlash.ready || !gFlash.lock) return QCOM_CAM_ERR_NOT_READY;
+    if (mode != 0u) {
+        if (!gStream) return QCOM_CAM_ERR_NOT_READY;
+        IOLockLock(gStream->lock);
+        const bool clientOpen = gStream->ucOpen;
+        IOLockUnlock(gStream->lock);
+        if (!clientOpen) return QCOM_CAM_ERR_NOT_READY;
+    }
+    const uint64_t now = nowMs();
+    IOLockLock(gFlash.lock);
+    bool ok = true;
+    if (mode == 0u) {
+        ok = flashForceOffLocked();
+        IOLog("QCOM_CAM flash off ok=%u\n", ok ? 1u : 0u);
+    } else if (mode == 1u) {
+        const uint32_t maxTorch = QCOM_MODEL_FLASH_MAX_TORCH_MA ? QCOM_MODEL_FLASH_MAX_TORCH_MA : 200u;
+        uint32_t ma = currentMa;
+        if (ma < 10u) ma = 10u;
+        if (ma > maxTorch) ma = maxTorch;
+        const uint32_t perCh = ma / 2u;
+        const uint8_t itarg = static_cast<uint8_t>((perCh >= 5u ? (perCh / 5u - 1u) : 0u) & 0x7fu);
+        ok = spmiFlashWrite8(0x4eu, 0x00u) &&
+             spmiFlashWrite8(0x3eu, 0x00u) &&
+             spmiFlashWrite8(0x3fu, 0x00u) &&
+             spmiFlashWrite8(0x49u, 0x03u) &&
+             spmiFlashWrite8(0x42u, itarg) &&
+             spmiFlashWrite8(0x43u, itarg) &&
+             spmiFlashWrite8(0x4au, 0x01u) &&
+             spmiFlashWrite8(0x4bu, 0x01u) &&
+             spmiFlashWrite8(0x46u, 0x80u) &&
+             spmiFlashWrite8(0x4eu, gFlash.ledMask);
+        gFlash.active = ok;
+        gFlash.mode = ok ? 1u : 0u;
+        if (ok) gFlash.lastKeepaliveMs = now;
+        IOLog("QCOM_CAM flash torch ma=%u itarg=%u ok=%u\n", ma, itarg, ok ? 1u : 0u);
+    } else if (mode == 2u) {
+        if (gFlash.lastStrobeMs != 0ULL && now >= gFlash.lastStrobeMs && (now - gFlash.lastStrobeMs) < 500ULL) {
+            IOLockUnlock(gFlash.lock);
+            return QCOM_CAM_ERR_IO;
+        }
+        const uint32_t maxFlash = QCOM_MODEL_FLASH_MAX_FLASH_MA ? QCOM_MODEL_FLASH_MAX_FLASH_MA : 500u;
+        uint32_t ma = currentMa;
+        if (ma < 25u) ma = 25u;
+        if (ma > maxFlash) ma = maxFlash;
+        uint32_t ms = durationMs;
+        if (ms < 50u) ms = 50u;
+        if (ms > 500u) ms = 500u;
+        const uint32_t perChUa = (ma * 1000u) / 2u;
+        const uint8_t itarg = static_cast<uint8_t>((perChUa > 12500u ? (perChUa / 12500u - 1u) : 0u) & 0x7fu);
+        const uint8_t timer = static_cast<uint8_t>(0x80u | ((ms / 10u) & 0x7fu));
+        ok = spmiFlashWrite8(0x4eu, 0x00u) &&
+             spmiFlashWrite8(0x3eu, timer) &&
+             spmiFlashWrite8(0x3fu, timer) &&
+             spmiFlashWrite8(0x49u, 0x00u) &&
+             spmiFlashWrite8(0x42u, itarg) &&
+             spmiFlashWrite8(0x43u, itarg) &&
+             spmiFlashWrite8(0x4au, 0x01u) &&
+             spmiFlashWrite8(0x4bu, 0x01u) &&
+             spmiFlashWrite8(0x46u, 0x80u) &&
+             spmiFlashWrite8(0x4eu, gFlash.ledMask);
+        gFlash.active = ok;
+        gFlash.mode = ok ? 2u : 0u;
+        if (ok) {
+            gFlash.lastStrobeMs = now;
+            gFlash.lastKeepaliveMs = now;
+        }
+        IOLog("QCOM_CAM flash strobe ma=%u ms=%u ok=%u\n", ma, ms, ok ? 1u : 0u);
+    } else {
+        ok = false;
+    }
+    IOLockUnlock(gFlash.lock);
+    return ok ? QCOM_CAM_OK : QCOM_CAM_ERR_IO;
+}
+
+extern "C" int qcom_cam_uc_release(uint32_t slotIdx, uint32_t generation) {
+    if (!gStream || slotIdx >= kQcomCamRingSlots) return QCOM_CAM_ERR_INVALID;
+    IOLockLock(gStream->lock);
+    const bool ok = qcom_cam_ring_release_gen(&gStream->ring, slotIdx, generation);
+    gStream->lastAcquireMs = nowMs();
+    IOLockUnlock(gStream->lock);
+    return ok ? QCOM_CAM_OK : QCOM_CAM_ERR_INVALID;
 }
 
 extern "C" int qcom_cam_uc_set_exposure(uint32_t expLines, uint32_t gain, uint32_t frameLines) {
@@ -1396,6 +1639,82 @@ extern "C" void qcom_cam_uc_log(const char *msg) {
     kprintf("QCOM_CAM_U: %s\n", msg);
 }
 
+static void probeFlashSpmi(void) {
+    Window core{}, cnfg{}, obs{};
+    if (!mapWindow(core, 0x0c400000ULL, 0x3000ULL) || !mapWindow(cnfg, 0x0c42d000ULL, 0x4000ULL)) {
+        unmapWindow(cnfg);
+        unmapWindow(core);
+        return;
+    }
+    const uint32_t ver = rd32(core, 0x00u);
+    const uint32_t apids = rd32(core, 0x04u) & 0x7ffu;
+    if (ver < 0x70000000u || ver >= 0x80000000u || apids == 0u || apids > 1024u) {
+        IOLog("QCOM_CAM flash_spmi bad_arb ver=%08x apids=%u\n", ver, apids);
+        unmapWindow(cnfg);
+        unmapWindow(core);
+        return;
+    }
+    const uint64_t obsSize = ((static_cast<uint64_t>(apids) * 0x20u) + 0xfffULL) & ~0xfffULL;
+    if (!mapWindow(obs, 0x0c440000ULL, obsSize)) {
+        unmapWindow(cnfg);
+        unmapWindow(core);
+        return;
+    }
+    int foundApid = -1, foundOwner = -1;
+    for (uint32_t i = 0; i < apids; ++i) {
+        const uint32_t map = rd32(core, 0x2000u + 4u * i);
+        if (!map || ((map >> 8) & 0xfffu) != 0x1eeu) continue;
+        const int owner = static_cast<int>(rd32(cnfg, 4u * i) & 7u);
+        if (foundApid < 0 || owner == 0) {
+            foundApid = static_cast<int>(i);
+            foundOwner = owner;
+        }
+    }
+    auto spmiRead8 = [&](int apid, uint8_t reg, uint8_t &val) -> bool {
+        const uint32_t ch = 0x20u * static_cast<uint32_t>(apid);
+        wr32(obs, ch + 0x00u, (1u << 27) | (static_cast<uint32_t>(reg) << 4));
+        for (unsigned n = 0; n < 10000u; ++n) {
+            const uint32_t st = rd32(obs, ch + 0x08u);
+            if (st & 1u) {
+                if (st & 0xeu) return false;
+                val = static_cast<uint8_t>(rd32(obs, ch + 0x18u) & 0xffu);
+                return true;
+            }
+        }
+        return false;
+    };
+    if (foundApid >= 0) {
+        uint8_t rMin = 0, rMaj = 0, pType = 0, pSub = 0, pSt = 0;
+        const bool ok = spmiRead8(foundApid, 0x01u, rMin) &&
+                        spmiRead8(foundApid, 0x02u, rMaj) &&
+                        spmiRead8(foundApid, 0x04u, pType) &&
+                        spmiRead8(foundApid, 0x05u, pSub) &&
+                        spmiRead8(foundApid, 0x08u, pSt);
+        IOLog("QCOM_CAM flash_spmi sid=1 base=0xee00 apid=%d owner=%d ok=%u type=0x%02x sub=0x%02x rev=%u.%u st=0x%02x\n",
+              foundApid, foundOwner, ok ? 1u : 0u, pType, pSub, rMaj, rMin, pSt);
+        if (ok && foundOwner == 0 && pType == 0x18u && pSub == 0x07u) {
+            if (mapWindow(gFlash.chnl, 0x0c500000ULL + static_cast<uint64_t>(foundApid) * 0x1000ULL, 0x1000ULL)) {
+                gFlash.lock = IOLockAlloc();
+                gFlash.apid = foundApid;
+                gFlash.ledMask = 0x03u;
+                gFlash.ready = (gFlash.lock != nullptr);
+                if (!gFlash.ready) unmapWindow(gFlash.chnl);
+            }
+        }
+    } else {
+        IOLog("QCOM_CAM flash_spmi sid=1 base=0xee00 not_found apids=%u\n", apids);
+    }
+    unmapWindow(obs);
+    unmapWindow(cnfg);
+    unmapWindow(core);
+}
+
+extern "C" void qcom_sm8650_run_worker(uint32_t bootMode);
+
+extern "C" void qcom_cam_platform_run_worker(uint32_t bootMode) {
+    qcom_sm8650_run_worker(bootMode);
+}
+
 extern "C" void qcom_sm8650_run_worker(uint32_t bootMode) {
     thread_set_thread_name(current_thread(), "qcom-camera");
     CamHw hw{};
@@ -1429,6 +1748,7 @@ extern "C" void qcom_sm8650_run_worker(uint32_t bootMode) {
         }
     }
     qcom_camera_stats[0] = 3u;
+    probeFlashSpmi();
 
     if (!camSubsysOn()) {
         qcom_camera_stats[2] = static_cast<uint32_t>(QCOM_CAM_ERR_IO);

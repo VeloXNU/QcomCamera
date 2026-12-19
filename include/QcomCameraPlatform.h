@@ -42,6 +42,8 @@ typedef struct {
     uint32_t sensor_count;
 } QcomCamBoardSensors;
 
+void qcom_cam_platform_run_worker(uint32_t bootMode);
+
 #ifdef __cplusplus
 }
 #endif

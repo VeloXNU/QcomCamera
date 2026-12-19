@@ -85,6 +85,63 @@ static inline bool qcom_cci_recover_idle(const QcomCciOps *ops) {
     return ops->get_sda(ops->ctx) && ops->get_scl(ops->ctx);
 }
 
+static inline bool qcom_cci_probe_addr(const QcomCciOps *ops, uint8_t slave8) {
+    qcom_cci_start(ops);
+    bool ack = qcom_cci_write_byte(ops, (uint8_t)(slave8 & ~1u));
+    qcom_cci_stop(ops);
+    return ack;
+}
+
+static inline bool qcom_cci_read_reg8(
+    const QcomCciOps *ops, uint8_t slave8, uint8_t reg, uint8_t *valOut) {
+    bool ok = false;
+    qcom_cci_start(ops);
+    if (qcom_cci_write_byte(ops, (uint8_t)(slave8 & ~1u)) &&
+        qcom_cci_write_byte(ops, reg)) {
+        qcom_cci_start(ops);
+        if (qcom_cci_write_byte(ops, (uint8_t)(slave8 | 1u))) {
+            *valOut = qcom_cci_read_byte(ops, false);
+            ok = true;
+        }
+    }
+    qcom_cci_stop(ops);
+    return ok;
+}
+
+static inline bool qcom_cci_write_reg8(
+    const QcomCciOps *ops, uint8_t slave8, uint8_t reg, uint8_t val) {
+    qcom_cci_start(ops);
+    bool ok = qcom_cci_write_byte(ops, (uint8_t)(slave8 & ~1u)) &&
+              qcom_cci_write_byte(ops, reg) &&
+              qcom_cci_write_byte(ops, val);
+    qcom_cci_stop(ops);
+    return ok;
+}
+
+/* Direct 2-byte VCM actuator write/read (DW9714 / CN3927 family at 0x18). */
+static inline bool qcom_cci_write_raw2(
+    const QcomCciOps *ops, uint8_t slave8, uint8_t b0, uint8_t b1) {
+    qcom_cci_start(ops);
+    bool ok = qcom_cci_write_byte(ops, (uint8_t)(slave8 & ~1u)) &&
+              qcom_cci_write_byte(ops, b0) &&
+              qcom_cci_write_byte(ops, b1);
+    qcom_cci_stop(ops);
+    return ok;
+}
+
+static inline bool qcom_cci_read_raw2(
+    const QcomCciOps *ops, uint8_t slave8, uint8_t out[2]) {
+    if (!out) return false;
+    qcom_cci_start(ops);
+    bool ok = qcom_cci_write_byte(ops, (uint8_t)(slave8 | 1u));
+    if (ok) {
+        out[0] = qcom_cci_read_byte(ops, true);
+        out[1] = qcom_cci_read_byte(ops, false);
+    }
+    qcom_cci_stop(ops);
+    return ok;
+}
+
 static inline bool qcom_cci_read_regs16(
     const QcomCciOps *ops, uint8_t slave8, uint16_t reg, uint8_t *buf, unsigned count, uint32_t *ackMask) {
     uint32_t mask = 0;

@@ -59,13 +59,14 @@ public:
         switch (selector) {
         case kQcomCamSelStart: {
             if (args->scalarInputCount < 2 || args->scalarOutputCount < 9) return kIOReturnBadArgument;
-            uint64_t out[9]{};
+            uint64_t out[10]{};
             const int rc = qcom_cam_uc_start(
                 static_cast<uint32_t>(args->scalarInput[0]),
                 static_cast<uint32_t>(args->scalarInput[1]),
                 out);
             if (rc != 0) return kIOReturnIOError;
-            for (unsigned i = 0; i < 9u; ++i) args->scalarOutput[i] = out[i];
+            const unsigned nOut = (args->scalarOutputCount >= 10) ? 10u : 9u;
+            for (unsigned i = 0; i < nOut; ++i) args->scalarOutput[i] = out[i];
             return kIOReturnSuccess;
         }
         case kQcomCamSelStop:
@@ -75,17 +76,22 @@ public:
         case kQcomCamSelAcquireFrame: {
             if (args->scalarInputCount < 1 || args->scalarOutputCount < 8) return kIOReturnBadArgument;
             uint64_t out[8]{};
-            const int rc = qcom_cam_uc_acquire(static_cast<uint32_t>(args->scalarInput[0]), out);
+            const uint32_t flags =
+                (args->scalarInputCount >= 2) ? static_cast<uint32_t>(args->scalarInput[1]) : 0u;
+            const int rc = qcom_cam_uc_acquire_ex(static_cast<uint32_t>(args->scalarInput[0]), flags, out);
             if (rc == 1) return kIOReturnTimeout;
             if (rc != 0) return kIOReturnNotReady;
             for (unsigned i = 0; i < 8u; ++i) args->scalarOutput[i] = out[i];
             return kIOReturnSuccess;
         }
-        case kQcomCamSelReleaseFrame:
+        case kQcomCamSelReleaseFrame: {
             if (args->scalarInputCount < 1) return kIOReturnBadArgument;
-            return qcom_cam_uc_release(static_cast<uint32_t>(args->scalarInput[0])) == 0
+            const uint32_t gen =
+                (args->scalarInputCount >= 2) ? static_cast<uint32_t>(args->scalarInput[1]) : 0u;
+            return qcom_cam_uc_release(static_cast<uint32_t>(args->scalarInput[0]), gen) == 0
                 ? kIOReturnSuccess
                 : kIOReturnBadArgument;
+        }
 
         case kQcomCamSelSetExposure:
             if (args->scalarInputCount < 3) return kIOReturnBadArgument;
@@ -95,6 +101,33 @@ public:
                 static_cast<uint32_t>(args->scalarInput[2])) == 0
                 ? kIOReturnSuccess
                 : kIOReturnNotReady;
+
+        case kQcomCamSelSetFocus:
+            if (args->scalarInputCount < 2) return kIOReturnBadArgument;
+            return qcom_cam_uc_set_focus(
+                static_cast<uint32_t>(args->scalarInput[0]),
+                static_cast<uint32_t>(args->scalarInput[1])) == 0
+                ? kIOReturnSuccess
+                : kIOReturnUnsupported;
+
+        case kQcomCamSelSetFlash:
+            if (args->scalarInputCount < 4) return kIOReturnBadArgument;
+            return qcom_cam_uc_set_flash(
+                static_cast<uint32_t>(args->scalarInput[0]),
+                static_cast<uint32_t>(args->scalarInput[1]),
+                static_cast<uint32_t>(args->scalarInput[2]),
+                static_cast<uint32_t>(args->scalarInput[3])) == 0
+                ? kIOReturnSuccess
+                : kIOReturnUnsupported;
+
+        case kQcomCamSelPinSlot: {
+            if (args->scalarInputCount < 1) return kIOReturnBadArgument;
+            const uint32_t gen =
+                (args->scalarInputCount >= 2) ? static_cast<uint32_t>(args->scalarInput[1]) : 0u;
+            return qcom_cam_uc_pin_slot(static_cast<uint32_t>(args->scalarInput[0]), gen) == 0
+                ? kIOReturnSuccess
+                : kIOReturnBadArgument;
+        }
 
         case kQcomCamSelGetStatus: {
             if (args->scalarOutputCount < 8) return kIOReturnBadArgument;

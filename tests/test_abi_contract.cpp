@@ -14,7 +14,7 @@
 int main() {
     assert(strcmp(kQcomCamServiceName, "QcomCamera") == 0);
     assert(strcmp(kQcomCamUserClientClass, "QcomCameraUserClient") == 0);
-    assert(kQcomCamRingSlots == 3u);
+    assert(kQcomCamRingSlots == 5u);
     assert(kQcomCamSlotBytesMax == 17u * 1024u * 1024u);
     assert(kQcomCamSlotBytesFallback == 6656u * 1024u);
 
@@ -25,6 +25,9 @@ int main() {
     assert(kQcomCamSelSetExposure == 4);
     assert(kQcomCamSelGetStatus == 5);
     assert(kQcomCamSelLog == 6);
+    assert(kQcomCamSelSetFocus == 7);
+    assert(kQcomCamSelSetFlash == 8);
+    assert(kQcomCamSelPinSlot == 9);
 
     assert(QCOM_CAM_OK == 0);
     assert(QCOM_CAM_ERR_INVALID < 0 && QCOM_CAM_ERR_IO < 0);

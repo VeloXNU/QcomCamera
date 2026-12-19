@@ -14,6 +14,7 @@ fi
 echo "[2/4] Validating camera models and sensor codegen..."
 python3 "$ROOT/tools/camera_model.py" --model qvanise --ios 18 --cflags >/dev/null
 python3 "$ROOT/tools/camera_model.py" --model qvanise --ios 27 --cflags >/dev/null
+python3 "$ROOT/tools/camera_model.py" --model qvanise --generate-header "$ROOT/models/qvanise.h"
 if [ -n "${VELO_FIRMWARE_DUMP_REPO:-}" ] || [ -d "$ROOT/vendor-dump" ]; then
     python3 "$ROOT/tools/gen-sensor-tables.py" >/dev/null
 else
@@ -23,7 +24,7 @@ fi
 CXX="${CXX:-c++}"
 CC="${CC:-cc}"
 SANITIZERS="-fsanitize=address,undefined -fno-omit-frame-pointer"
-CFLAGS_COMMON="-O2 -g -Wall -Wextra -Werror $SANITIZERS -I$ROOT/include -I$ROOT/core -I$ROOT/sensors -I$ROOT/sensors/ov13b10 -I$ROOT/sensors/ov20b40 -I$ROOT/platform/qcom -I$ROOT/platform/sm8650 -I$ROOT"
+CFLAGS_COMMON="-O2 -g -Wall -Wextra -Werror $SANITIZERS -DQCAM_MODEL_HEADER=\"models/qvanise.h\" -I$ROOT/include -I$ROOT/core -I$ROOT/sensors -I$ROOT/sensors/ov13b10 -I$ROOT/sensors/ov20b40 -I$ROOT/platform/qcom -I$ROOT/platform/sm8650 -I$ROOT/models -I$ROOT"
 
 echo "[3/4] Compiling shared C modules + host test suites..."
 $CC $CFLAGS_COMMON -std=c11 -c "$ROOT/sensors/ov13b10/Ov13b10.c" -o "$OUT_DIR/Ov13b10.o"

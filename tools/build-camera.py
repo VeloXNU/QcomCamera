@@ -41,6 +41,9 @@ def strip_mod_init(obj: Path, sym: str) -> None:
 
 def build_kernel_object(ios_ver: str, model_data: dict, model_flags: list[str], out: Path) -> Path:
     legacy = ios_ver == "18"
+    soc = model_data["soc"].lower()
+    if soc != "sm8650":
+        raise SystemExit(f"Unsupported SoC {soc!r} (add platform/{soc} sources in build-camera.py)")
     objdir = (
         hw.OBJ_DIR
         if legacy
@@ -52,6 +55,8 @@ def build_kernel_object(ios_ver: str, model_data: dict, model_flags: list[str], 
         False: hw.load_cmd_json(objdir / "bsd/DEVELOPMENT/kern_exec.o.json"),
     }
     inc = [
+        "-I" + str(ROOT),
+    ] + [
         "-I" + str(ROOT / p)
         for p in (
             "include",
@@ -60,7 +65,7 @@ def build_kernel_object(ios_ver: str, model_data: dict, model_flags: list[str], 
             "sensors/ov13b10",
             "sensors/ov20b40",
             "platform/qcom",
-            "platform/sm8650",
+            f"platform/{soc}",
             "models",
         )
     ] + ["-I" + str(tree / "osfmk")]
@@ -111,6 +116,17 @@ def build_kernel_object(ios_ver: str, model_data: dict, model_flags: list[str], 
         if sym in undef:
             sys.exit(f"Missing internal export in QcomCamera.o: {sym}")
     print(f"OK kernel object: {module} ({module.stat().st_size} bytes)")
+    if legacy:
+        exec_obj = out / "QcomCamera.exec.o"
+        subprocess.run(
+            [
+                "xcrun", "ld", "-r", "-arch", "arm64e",
+                "-rename_section", "__TEXT", "__text", "__QCOM_EXEC", "__text",
+                str(module), "-o", str(exec_obj),
+            ],
+            check=True,
+        )
+        print(f"OK kernel exec object: {exec_obj} ({exec_obj.stat().st_size} bytes)")
     return module
 
 
@@ -161,25 +177,28 @@ def build_userspace_dylib(ios_ver: str, model_flags: list[str], out: Path) -> tu
         "sensors/ov20b40/Ov20b40.c",
         "sensors/SensorRegistry.c",
         "isp/SoftIspNeon.c",
+        "adapters/apple-cmcapture/QCamIokitClient.c",
+        "adapters/apple-cmcapture/CmCaptureProfile.c",
+        "adapters/apple-cmcapture/QCamDevice.c",
+        "adapters/apple-cmcapture/QCamPhotoEncoder.c",
+        "adapters/apple-cmcapture/QCamVideoPipeline.c",
     ]
-    mm_srcs = [
-        "isp/MetalIspPipeline.mm",
-        "adapters/apple-cmcapture/QCamIokitClient.mm",
-        "adapters/apple-cmcapture/QCamPhotoEncoder.mm",
-        "adapters/apple-cmcapture/QCamVideoPipeline.mm",
-        "adapters/apple-cmcapture/QCamDevice.mm",
-        "adapters/apple-cmcapture/QCamBridgeInit.mm",
+    m_srcs = [
+        "isp/MetalIspPipeline.m",
     ]
     for rel in c_srcs:
         src = ROOT / rel
         obj = out / ("u_" + src.stem + ".o")
-        subprocess.run(["xcrun", "clang", *common, "-std=c11", "-c", str(src), "-o", str(obj)], check=True)
+        subprocess.run(
+            ["xcrun", "clang", *common, "-std=gnu11", "-fblocks", "-c", str(src), "-o", str(obj)],
+            check=True,
+        )
         objs.append(obj)
-    for rel in mm_srcs:
+    for rel in m_srcs:
         src = ROOT / rel
         obj = out / ("u_" + src.stem + ".o")
         subprocess.run(
-            ["xcrun", "clang++", *common, "-std=c++17", "-c", str(src), "-o", str(obj)],
+            ["xcrun", "clang", *common, "-std=gnu11", "-fblocks", "-c", str(src), "-o", str(obj)],
             check=True,
         )
         objs.append(obj)
@@ -187,12 +206,10 @@ def build_userspace_dylib(ios_ver: str, model_flags: list[str], out: Path) -> tu
     dylib = out / "libQCam.A.dylib"
     subprocess.run(
         [
-            "xcrun", "clang++", "-target", target, "-isysroot", sysroot, "-dynamiclib",
+            "xcrun", "clang", "-target", target, "-isysroot", sysroot, "-dynamiclib",
             "-install_name", "/usr/lib/libQCam.A.dylib",
             "-Wl,-reexport-lobjc",
             *map(str, objs),
-            "-framework", "AVFoundation",
-            "-framework", "CoreAudio",
             "-framework", "CoreFoundation",
             "-framework", "CoreGraphics",
             "-framework", "CoreMedia",
@@ -344,6 +361,7 @@ def main() -> None:
     args = ap.parse_args()
 
     model_data = camera_model.load_model(ROOT, args.model)
+    (ROOT / "models" / f"{args.model}.h").write_text(camera_model.generate_header(model_data))
     model_flags = camera_model.cflags_for_model(model_data, args.ios)
     out = ROOT / "out" / ("22G100" if args.ios == "18" else "24A446")
     out.mkdir(parents=True, exist_ok=True)

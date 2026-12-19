@@ -5,11 +5,13 @@
 #include <vector>
 
 #include "AeAwbControl.h"
+#include "AfControl.h"
 #include "CameraRing.h"
 #include "CameraSession.h"
 #include "CciProtocol.h"
 #include "QcomCamSmmu.h"
 #include "SensorRegistry.h"
+#include "ZoomController.h"
 
 namespace {
 
@@ -20,47 +22,62 @@ void test_ring_state_machine() {
     assert(ring.pendingSlot == 0);
 
     /* SOF 1: promote pending=0 -> writing=0, pick next=1 */
-    int32_t next = qcom_cam_ring_on_sof(&ring);
+    int32_t next = qcom_cam_ring_on_sof(&ring, 100ULL);
     assert(ring.writingSlot == 0);
     assert(ring.state[0] == QCOM_CAM_SLOT_WRITING);
     assert(next == 1);
 
-    /* EOF 1: complete slot 0 */
+    /* EOF 1: complete slot 0 (keeps SOF timestamp 100ULL instead of EOF 1000ULL) */
     qcom_cam_ring_on_eof(&ring, 1000ULL, 500u, 256u, 3200u);
     assert(ring.framesDone == 1u);
     assert(ring.state[0] == QCOM_CAM_SLOT_READY);
     assert(ring.seq[0] == 1u);
+    assert(ring.ts[0] == 100ULL);
 
-    /* Consumer acquires slot 0 */
+    /* Consumer acquires slot 0 + ZSL pins it (refcount 2) */
     int32_t acq = qcom_cam_ring_acquire_latest(&ring);
     assert(acq == 0);
     assert(ring.state[0] == QCOM_CAM_SLOT_READING);
+    assert(ring.readerCount[0] == 1u);
     assert(ring.activeReaders == 1u);
+    assert(qcom_cam_ring_pin_slot(&ring, 0u));
+    assert(ring.readerCount[0] == 2u);
     assert(qcom_cam_ring_acquire_latest(&ring) == -1);
 
-    /* SOF 2 & 3 while slot 0 is still READING: slot 0 must NOT be overwritten */
-    next = qcom_cam_ring_on_sof(&ring);
+    /* Preview releases its ref: slot 0 stays READING for ZSL worker until second release */
+    assert(qcom_cam_ring_release(&ring, 0u));
+    assert(ring.state[0] == QCOM_CAM_SLOT_READING);
+    assert(ring.readerCount[0] == 1u);
+    assert(ring.activeReaders == 1u);
+
+    /* SOF 2..7 while slot 0 is still pinned READING: slot 0 must NOT be overwritten */
+    next = qcom_cam_ring_on_sof(&ring, 200ULL);
     assert(ring.writingSlot == 1);
     assert(next == 2);
     qcom_cam_ring_on_eof(&ring, 2000ULL, 500u, 256u, 3200u);
-    next = qcom_cam_ring_on_sof(&ring);
+    next = qcom_cam_ring_on_sof(&ring, 300ULL);
     assert(ring.writingSlot == 2);
-    /* Only slots 1 (READY) and 0 (READING) exist; pick must avoid slot 0 */
-    assert(next == 1);
+    assert(next == 3);
+    qcom_cam_ring_on_eof(&ring, 2500ULL, 500u, 256u, 3200u);
+    next = qcom_cam_ring_on_sof(&ring, 400ULL);
+    assert(ring.writingSlot == 3);
+    assert(next == 4);
     assert(ring.state[0] == QCOM_CAM_SLOT_READING);
 
-    /* Release slot 0 */
+    /* Final release frees slot 0 */
     assert(qcom_cam_ring_release(&ring, 0u));
     assert(ring.state[0] == QCOM_CAM_SLOT_FREE);
+    assert(ring.readerCount[0] == 0u);
     assert(ring.activeReaders == 0u);
     assert(!qcom_cam_ring_release(&ring, kQcomCamRingSlots));
+    assert(!qcom_cam_ring_pin_slot(&ring, 0u));
 
-    /* Latest frame (slot 2) acquired */
+    /* Latest frame (slot 3) acquired */
     qcom_cam_ring_on_eof(&ring, 3000ULL, 600u, 512u, 3200u);
     acq = qcom_cam_ring_acquire_latest(&ring);
-    assert(acq == 2);
-    assert(ring.seq[2] == 3u);
-    assert(ring.exp[2] == 600u);
+    assert(acq == 3);
+    assert(ring.seq[3] == 4u);
+    assert(ring.exp[3] == 600u);
 }
 
 void test_session_and_fps() {
@@ -87,6 +104,16 @@ void test_session_and_fps() {
 
     uint32_t m120 = qcom_cam_select_mode(rear, 1280u, 720u, 120000u, false, kQcomCamSlotBytesMax);
     assert(rear->modes[m120].fps_milli >= 120000u);
+
+    /* Photo vs Video mode separation on OV13B10 */
+    uint32_t mVid1080p30 = qcom_cam_select_mode(rear, 1920u, 1080u, 30000u, false, kQcomCamSlotBytesMax);
+    assert(mVid1080p30 == 1u && rear->modes[mVid1080p30].width == 2104u && rear->modes[mVid1080p30].height == 1560u);
+    uint32_t mVid1080p60 = qcom_cam_select_mode(rear, 1920u, 1080u, 60000u, false, kQcomCamSlotBytesMax);
+    assert(mVid1080p60 == 1u && rear->modes[mVid1080p60].width == 2104u && rear->modes[mVid1080p60].height == 1560u);
+    uint32_t mVid4k30 = qcom_cam_select_mode(rear, 3840u, 2160u, 30000u, false, kQcomCamSlotBytesMax);
+    assert(mVid4k30 == 0u && rear->modes[mVid4k30].width == 4208u && rear->modes[mVid4k30].height == 3120u);
+    uint32_t mPhoto12m = qcom_cam_select_mode(rear, 4208u, 3120u, 30000u, true, kQcomCamSlotBytesMax);
+    assert(mPhoto12m == 0u && rear->modes[mPhoto12m].width == 4208u && rear->modes[mPhoto12m].height == 3120u);
 
     /* VTS scaling for lower target FPS (e.g., 24fps on a 30fps or 60fps mode) */
     const QcomCamMode *mode = &rear->modes[1];
@@ -275,6 +302,21 @@ void test_cci_protocol() {
     /* NACK on wrong slave address */
     assert(!qcom_cci_read_regs16(&ops, 0x20u, 0x300au, id, 2u, &ack));
     assert(ack == 0u);
+    assert(qcom_cci_probe_addr(&ops, 0x6cu));
+    assert(!qcom_cci_probe_addr(&ops, 0x20u));
+
+    /* 8-bit register & direct 2-byte VCM write/read helpers */
+    assert(qcom_cci_write_reg8(&ops, 0x6cu, 0x05u, 0xa7u));
+    uint8_t vcmWr[2]{0x12u, 0xcdu};
+    mock.curReg = 0u;
+    assert(qcom_cci_write_raw2(&ops, 0x6cu, vcmWr[0], vcmWr[1]));
+    uint8_t vcmRd[2]{};
+    mock.curReg = (static_cast<uint16_t>(vcmWr[0]) << 8) | vcmWr[1];
+    mock.mem[mock.curReg] = 0x33u;
+    mock.mem[mock.curReg + 1u] = 0x44u;
+    assert(qcom_cci_read_raw2(&ops, 0x6cu, vcmRd));
+    assert(vcmRd[0] == 0x33u && vcmRd[1] == 0x44u);
+    assert(!qcom_cci_read_raw2(&ops, 0x20u, vcmRd));
 
     const QcomCamReg seq[] = {
         {0x0103u, 0x01u, 0u},
@@ -352,14 +394,222 @@ void test_smmu_bypass() {
     (void)mock_smmu_wr;
 }
 
+void test_zoom_controller() {
+    QcomZoomState z{};
+    qcom_zoom_init(&z, 1.0f, 8.0f);
+    assert(z.currentZoom == 1.0f && z.targetZoom == 1.0f);
+
+    qcom_zoom_set_target(&z, 12.0f);
+    assert(z.targetZoom == 8.0f);
+    qcom_zoom_set_target(&z, 0.2f);
+    assert(z.targetZoom == 1.0f);
+
+    qcom_zoom_set_target(&z, 2.0f);
+    float prev = z.currentZoom;
+    for (int i = 0; i < 20; ++i) {
+        float cur = qcom_zoom_step(&z);
+        assert(cur >= prev && cur <= 2.0f);
+        prev = cur;
+    }
+    assert(z.currentZoom > 1.99f);
+
+    uint32_t cx = 1u, cy = 1u, cw = 1u, ch = 1u;
+    qcom_zoom_compute_crop(4208u, 3120u, 1920u, 1080u, 2.0f, &cx, &cy, &cw, &ch);
+    assert((cx & 1u) == 0u && (cy & 1u) == 0u && (cw & 1u) == 0u && (ch & 1u) == 0u);
+    assert(cw == 2104u && ch < 1200u && cx > 0u && cy > 0u);
+}
+
+static uint32_t synth_sharpness(uint16_t dacPos, uint16_t truePeak) {
+    int32_t d = static_cast<int32_t>(dacPos) - static_cast<int32_t>(truePeak);
+    int64_t val = 100000LL - static_cast<int64_t>(d) * static_cast<int64_t>(d);
+    return val > 100LL ? static_cast<uint32_t>(val) : 100u;
+}
+
+void test_af_control() {
+    QcomAfState af{};
+    qcom_af_init(&af, 100u, 700u, 1023u);
+    assert(af.curPos == 100u && qcom_af_apple_status(&af) == 0);
+
+    const uint16_t truePeak = 388u;
+    qcom_af_trigger(&af);
+    assert(af.state == QCOM_AF_COARSE_SCAN && qcom_af_apple_status(&af) == 1);
+
+    for (int f = 0; f < 64 && af.state != QCOM_AF_LOCKED; ++f) {
+        uint16_t np = 0u;
+        uint32_t metric = synth_sharpness(af.curPos, truePeak);
+        (void)qcom_af_step(&af, metric, &np);
+    }
+    assert(af.state == QCOM_AF_LOCKED && qcom_af_apple_status(&af) == 4);
+    int32_t err = static_cast<int32_t>(af.curPos) - static_cast<int32_t>(truePeak);
+    assert(err >= -8 && err <= 8);
+
+    /* Continuous scene change triggers rescan when sharp metric drops >30% for 6 frames */
+    bool retriggered = false;
+    for (int f = 0; f < 10; ++f) {
+        uint16_t np = 0u;
+        if (qcom_af_step(&af, 20000u, &np)) {
+            retriggered = true;
+            break;
+        }
+    }
+    assert(retriggered && af.state == QCOM_AF_COARSE_SCAN);
+
+    /* Lock & manual override */
+    qcom_af_set_locked(&af, true);
+    uint16_t dummyPos = 0u;
+    assert(!qcom_af_step(&af, 1000u, &dummyPos));
+    uint16_t man = qcom_af_set_manual(&af, 0.5f);
+    assert(man == 400u && qcom_af_lens_position(&af) > 0.49f && qcom_af_lens_position(&af) < 0.51f);
+}
+
+void test_zsl_ring() {
+    QcomZslRing z{};
+    qcom_zsl_init(&z, 99u);
+    assert(z.cap == QCOM_ZSL_MAX_CAP);
+    assert(z.count == 0u);
+
+    if (QCOM_ZSL_MAX_CAP > 0u) {
+        QcomZslEntry e1{};
+        e1.slotIdx = 2u;
+        e1.seq = 10u;
+        e1.aeStable = false;
+        uint32_t ev = 999u;
+        assert(!qcom_zsl_push(&z, &e1, &ev));
+        assert(z.count == 1u);
+
+        QcomZslEntry picked{};
+        assert(qcom_zsl_pick_best(&z, 0u, &picked));
+        assert(picked.slotIdx == 2u && picked.seq == 10u);
+        assert(!qcom_zsl_pick_best(&z, 10u, &picked));
+
+        QcomZslEntry e2{};
+        e2.slotIdx = 3u;
+        e2.seq = 11u;
+        e2.aeStable = true;
+        bool evicted = qcom_zsl_push(&z, &e2, &ev);
+        if (QCOM_ZSL_MAX_CAP == 1u) {
+            assert(evicted && ev == 2u);
+        }
+        assert(qcom_zsl_pick_best(&z, 10u, &picked));
+        assert(picked.slotIdx == 3u && picked.seq == 11u && picked.aeStable);
+
+        uint32_t drained[8]{};
+        uint32_t n = qcom_zsl_clear(&z, drained, 8u);
+        assert(n == z.cap && z.count == 0u);
+        assert(drained[n - 1u] == 3u);
+    }
+
+    /* Multi-entry ring behavior (synthetic cap=2 test verifying aeStable preference) */
+    QcomZslRing z2{};
+    z2.cap = 2u;
+    z2.head = 0u;
+    z2.count = 0u;
+    QcomZslEntry entries[2]{};
+    if (sizeof(z2.entries) / sizeof(z2.entries[0]) >= 2u) {
+        entries[0].slotIdx = 0u; entries[0].seq = 5u; entries[0].aeStable = true;
+        entries[1].slotIdx = 1u; entries[1].seq = 6u; entries[1].aeStable = false;
+        uint32_t ev = 0u;
+        assert(!qcom_zsl_push(&z2, &entries[0], &ev));
+        assert(!qcom_zsl_push(&z2, &entries[1], &ev));
+        QcomZslEntry picked{};
+        assert(qcom_zsl_pick_best(&z2, 0u, &picked));
+        assert(picked.slotIdx == 0u && picked.seq == 5u);
+    }
+}
+
+void test_ring_p0_safety() {
+    QcomCamRing ring{};
+    qcom_cam_ring_reset(&ring);
+    const uint32_t g1 = ring.generation;
+    assert(g1 >= 1u);
+
+    /* P0-2: Slot 0 is PENDING immediately after reset and cannot be pinned or acquired. */
+    assert(ring.state[0] == QCOM_CAM_SLOT_PENDING);
+    assert(!qcom_cam_ring_pin_slot_gen(&ring, 0u, g1));
+    assert(qcom_cam_ring_acquire_latest(&ring) == -1);
+
+    /* SOF timestamp accuracy: frame 1 gets SOF1, frame 2 gets SOF2, frame 3 gets SOF3. */
+    int32_t p1 = qcom_cam_ring_on_sof(&ring, 111ULL);
+    assert(ring.writingSlot == 0 && p1 == 1);
+    assert(ring.state[1] == QCOM_CAM_SLOT_PENDING);
+    assert(!qcom_cam_ring_pin_slot_gen(&ring, 1u, g1));
+    qcom_cam_ring_on_eof(&ring, 9000ULL, 500u, 256u, 3200u);
+    assert(ring.state[0] == QCOM_CAM_SLOT_READY);
+    assert(ring.ts[0] == 111ULL);
+
+    int32_t p2 = qcom_cam_ring_on_sof(&ring, 222ULL);
+    assert(ring.writingSlot == 1 && p2 == 2);
+    assert(ring.state[2] == QCOM_CAM_SLOT_PENDING);
+    assert(!qcom_cam_ring_pin_slot_gen(&ring, 2u, g1));
+    qcom_cam_ring_on_eof(&ring, 9100ULL, 500u, 256u, 3200u);
+    assert(ring.state[1] == QCOM_CAM_SLOT_READY);
+    assert(ring.ts[1] == 222ULL);
+
+    int32_t p3 = qcom_cam_ring_on_sof(&ring, 333ULL);
+    assert(ring.writingSlot == 2 && p3 == 3);
+    qcom_cam_ring_on_eof(&ring, 9200ULL, 500u, 256u, 3200u);
+    assert(ring.state[2] == QCOM_CAM_SLOT_READY);
+    assert(ring.ts[2] == 333ULL);
+
+    /* P0-1: Pin max readers (kQcomCamRingSlots - 2 = 3 distinct slots). */
+    assert(QCOM_CAM_MAX_READERS == 3u);
+    assert(qcom_cam_ring_pin_slot_gen(&ring, 0u, g1));
+    assert(qcom_cam_ring_pin_slot_gen(&ring, 1u, g1));
+    assert(qcom_cam_ring_pin_slot_gen(&ring, 2u, g1));
+    assert(ring.activeReaders == 3u);
+
+    /* Already-pinned slot accepts additional refcount without increasing activeReaders. */
+    assert(qcom_cam_ring_pin_slot_gen(&ring, 0u, g1));
+    assert(ring.readerCount[0] == 2u && ring.activeReaders == 3u);
+    assert(qcom_cam_ring_release_gen(&ring, 0u, g1));
+    assert(ring.readerCount[0] == 1u && ring.activeReaders == 3u);
+
+    /* Run 20 SOF/EOF cycles while 3 slots are READING: NONE may be overwritten, 4th acquire fails. */
+    for (int i = 0; i < 20; ++i) {
+        int32_t pk = qcom_cam_ring_on_sof(&ring, 1000ULL + (uint64_t)i);
+        assert(pk != 0 && pk != 1 && pk != 2);
+        assert(ring.writingSlot != 0 && ring.writingSlot != 1 && ring.writingSlot != 2);
+        qcom_cam_ring_on_eof(&ring, 20000ULL + (uint64_t)i, 500u, 256u, 3200u);
+        assert(ring.state[0] == QCOM_CAM_SLOT_READING && ring.readerCount[0] == 1u);
+        assert(ring.state[1] == QCOM_CAM_SLOT_READING && ring.readerCount[1] == 1u);
+        assert(ring.state[2] == QCOM_CAM_SLOT_READING && ring.readerCount[2] == 1u);
+        assert(ring.activeReaders == 3u);
+        assert(qcom_cam_ring_acquire_latest(&ring) == -1);
+    }
+    /* Release all 3 readers cleanly -> zero leaked activeReaders. */
+    assert(qcom_cam_ring_release_gen(&ring, 0u, g1));
+    assert(qcom_cam_ring_release_gen(&ring, 1u, g1));
+    assert(qcom_cam_ring_release_gen(&ring, 2u, g1));
+    assert(ring.activeReaders == 0u);
+
+    /* P0-6: Stale generation pin/release must be rejected without touching new generation. */
+    qcom_cam_ring_reset(&ring);
+    const uint32_t g2 = ring.generation;
+    assert(g2 == g1 + 1u);
+    assert(qcom_cam_ring_on_sof(&ring, 500ULL) == 1);
+    qcom_cam_ring_on_eof(&ring, 5000ULL, 500u, 256u, 3200u);
+    assert(qcom_cam_ring_acquire_latest(&ring) == 0);
+    assert(ring.state[0] == QCOM_CAM_SLOT_READING && ring.readerCount[0] == 1u);
+    assert(!qcom_cam_ring_release_gen(&ring, 0u, g1));
+    assert(!qcom_cam_ring_pin_slot_gen(&ring, 0u, g1));
+    assert(ring.state[0] == QCOM_CAM_SLOT_READING && ring.readerCount[0] == 1u);
+    assert(ring.activeReaders == 1u);
+    assert(qcom_cam_ring_release_gen(&ring, 0u, g2));
+    assert(ring.state[0] == QCOM_CAM_SLOT_FREE && ring.activeReaders == 0u);
+}
+
 }  // namespace
 
 int main() {
     test_ring_state_machine();
+    test_ring_p0_safety();
+    test_zsl_ring();
     test_session_and_fps();
     test_ae_control();
     test_cci_protocol();
     test_smmu_bypass();
+    test_zoom_controller();
+    test_af_control();
     printf("PASS test_camera_core\n");
     return 0;
 }

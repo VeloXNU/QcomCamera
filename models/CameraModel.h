@@ -31,6 +31,14 @@ typedef struct QcomCamSensorProfile {
     uint32_t blackLevel;
     uint32_t maxFps;
     bool gdcRequired;
+    float gdcK1;
+    float gdcK2;
+    float ccm[9];
+    uint8_t actuatorSlave8;
+    uint8_t actuatorCciMaster;
+    uint16_t actuatorInfPos;
+    uint16_t actuatorMacroPos;
+    uint16_t actuatorMaxPos;
 } QcomCamSensorProfile;
 
 typedef struct QcomCamDeviceProfile {
@@ -42,9 +50,19 @@ typedef struct QcomCamDeviceProfile {
     bool swPhotoEncoderFallback;
     bool realtimeH264MovieRec;
     bool silenceAudioFallback;
+    uint32_t ringSlots;
+    uint32_t maxGpuInFlight;
+    uint8_t flashSpmiSid;
+    uint16_t flashBaseAddr;
+    uint8_t flashLedMask;
+    uint16_t flashMaxTorchMa;
+    uint16_t flashMaxFlashMa;
     uint32_t sensorCount;
     const QcomCamSensorProfile *sensors;
 } QcomCamDeviceProfile;
+
+static inline const QcomCamDeviceProfile *qcom_active_camera_profile(void);
+static inline const QcomCamDeviceProfile *qcom_cam_active_profile(void);
 
 #ifdef __cplusplus
 }

@@ -6,15 +6,14 @@
 #include <stdint.h>
 
 #include "QcomCamera.h"
-
-extern "C" void qcom_sm8650_run_worker(uint32_t bootMode);
+#include "QcomCameraPlatform.h"
 
 namespace {
 uint32_t gCamStarted = 0;
 uint32_t gCamMode = 0;
 
 void cameraWorkerEntry(void *, wait_result_t) {
-    qcom_sm8650_run_worker(gCamMode);
+    qcom_cam_platform_run_worker(gCamMode);
 }
 }  // namespace
 

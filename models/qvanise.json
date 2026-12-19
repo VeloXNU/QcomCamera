@@ -24,7 +24,17 @@
       "pixel_size_um": 1.12,
       "black_level": 64,
       "max_fps": 120,
-      "gdc_required": false
+      "gdc_required": false,
+      "gdc_k1": 0.0,
+      "gdc_k2": 0.0,
+      "ccm": [1.35, -0.25, -0.10, -0.15, 1.30, -0.15, -0.05, -0.30, 1.35],
+      "actuator": {
+        "slave_8bit": "0x18",
+        "cci_master": 1,
+        "inf_pos": 180,
+        "macro_pos": 850,
+        "max_pos": 1023
+      }
     },
     {
       "index": 1,
@@ -44,14 +54,27 @@
       "pixel_size_um": 1.0,
       "black_level": 64,
       "max_fps": 60,
-      "gdc_required": true
+      "gdc_required": true,
+      "gdc_k1": -0.08,
+      "gdc_k2": 0.02,
+      "ccm": [1.25, -0.18, -0.07, -0.12, 1.24, -0.12, -0.04, -0.22, 1.26]
     }
   ],
+  "flash": {
+    "type": "qcom-pmic-spmi",
+    "spmi_sid": 1,
+    "base_addr": "0xee00",
+    "led_mask": 3,
+    "max_torch_ma": 200,
+    "max_flash_ma": 500
+  },
   "pipeline": {
     "bgra_preview_required": false,
-    "metal_isp_enabled": false,
+    "metal_isp_enabled": true,
     "sw_photo_encoder_fallback": true,
     "realtime_h264_movie_rec": true,
-    "silence_audio_fallback": true
+    "silence_audio_fallback": true,
+    "ring_slots": 5,
+    "max_gpu_in_flight": 2
   }
 }

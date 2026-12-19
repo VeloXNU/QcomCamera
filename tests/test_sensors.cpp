@@ -49,7 +49,12 @@ int main() {
     assert(prof->sensorCount == 2u);
     assert(strcmp(prof->sensors[0].name, "ov13b10") == 0);
     assert(strcmp(prof->sensors[1].name, "ov20b40") == 0);
-    assert(!prof->metalIspEnabled);
+    assert(prof->metalIspEnabled);
+    assert(prof->ringSlots == 5u);
+    assert(prof->maxGpuInFlight == 2u);
+    assert(prof->flashSpmiSid == 1u && prof->flashBaseAddr == 0xee00u && prof->flashLedMask == 3u);
+    assert(prof->sensors[0].actuatorSlave8 == 0x18u);
+    assert(prof->sensors[1].actuatorSlave8 == 0u);
     assert(prof->swPhotoEncoderFallback);
     assert(prof->realtimeH264MovieRec);
 
